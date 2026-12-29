@@ -6,7 +6,14 @@
 
 use std::collections::HashMap;
 
-use crate::{Item, Page, Table, Zip, core_xml, esc, items, rgb8};
+use crate::{Item, Page, Table, Zip, esc, items, rgb8};
+
+fn core_xml(title: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>{}</dc:title></cp:coreProperties>",
+        esc(title)
+    )
+}
 
 /// Excel's grid: rows and columns per sheet.
 const MAX_ROWS: u32 = 1_048_576;

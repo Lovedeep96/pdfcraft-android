@@ -582,10 +582,17 @@ impl MobileSession {
         }
         let (bytes, config, pages) = self.with_doc(doc, |d| {
             // the app draws sticky notes itself, as fixed-size icons over the page
+            let hidden_notes = d
+                .info
+                .annotations
+                .iter()
+                .filter(|a| a.subtype == "Text")
+                .filter_map(|a| a.object.map(|(num, generation)| (num, generation, false)))
+                .collect();
             let config = RenderConfig {
                 password: d.password.as_deref().map(Arc::from),
                 hide_comments: d.comments_hidden(),
-                hide_notes: true,
+                annotations: Arc::new(hidden_notes),
                 ..RenderConfig::default()
             };
             (d.display.clone(), config, d.info.pages.len())
@@ -671,7 +678,7 @@ impl MobileSession {
                     kind: pdfcraft_engine::comment_kind(a).to_string(),
                     author: a.author.clone(),
                     contents: a.contents.clone(),
-                    modified: a.modified_raw.clone().or_else(|| a.modified.clone()),
+                    modified: a.modified_pdf.clone().or_else(|| a.modified.clone()),
                     rect: d.info.pages.get(a.page).map(|p| view_rect(p, a.rect)).unwrap_or_default(),
                     color: a.color.map(rgb),
                     name: a.name.clone(),
