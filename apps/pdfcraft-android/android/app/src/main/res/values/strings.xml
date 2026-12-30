@@ -345,6 +345,18 @@
     <string name="tools_filter_grayscale">Grayscale</string>
     <string name="tools_filter_whiteboard">Whiteboard</string>
     <string name="tools_filter_light_text">Light text</string>
+    <string name="tools_quality_file_size">Quality / File size</string>
+    <string name="tools_quality_low">Low</string>
+    <string name="tools_quality_medium">Medium</string>
+    <string name="tools_quality_regular">Regular</string>
+    <string name="tools_quality_high">High</string>
+    <string name="tools_quality_maximum">Maximum</string>
+    <string name="tools_quality_minimum_label">Minimum</string>
+    <string name="tools_quality_maximum_label">Maximum</string>
+    <string name="tools_quality_calculating">Calculating…</string>
+    <!-- Estimated PDF file size; %1$s is a formatted size such as "553.0 KB" -->
+    <string name="tools_quality_about_size">about %1$s</string>
+    <string name="tools_quality_lossless_note">Black and white stays lossless</string>
 
     <!-- App dialogs: the first comment's name prompt -->
     <!-- Verb: go on without entering a name -->

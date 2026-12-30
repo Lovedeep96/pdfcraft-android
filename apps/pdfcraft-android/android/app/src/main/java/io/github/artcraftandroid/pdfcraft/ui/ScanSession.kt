@@ -13,6 +13,7 @@ data class ScanSession(
     val forImage: Boolean,
     val name: String,
     val pages: List<Page>,
+    val quality: Int = ScanQuality.High.ordinal,
 ) {
     class Page(val path: String, val corners: FloatArray, val found: FloatArray?)
 
@@ -22,6 +23,7 @@ data class ScanSession(
         append("retake\t").append(retake?.toString().orEmpty()).append('\n')
         append("image\t").append(if (forImage) "1" else "0").append('\n')
         append("name\t").append(name.replace('\n', ' ').replace('\t', ' ')).append('\n')
+        append("quality\t").append(quality).append('\n')
         for (p in pages) {
             append("page\t").append(p.path).append('\t').append(p.corners.joinToString(","))
             append('\t').append(p.found?.joinToString(",").orEmpty()).append('\n')
@@ -39,6 +41,7 @@ data class ScanSession(
             var retake: Int? = null
             var forImage = false
             var name = ""
+            var quality = ScanQuality.High.ordinal
             val pages = mutableListOf<Page>()
             for (line in lines.drop(1)) {
                 val parts = line.split('\t')
@@ -48,13 +51,14 @@ data class ScanSession(
                     "retake" -> retake = value.toIntOrNull()
                     "image" -> forImage = value == "1"
                     "name" -> name = value
+                    "quality" -> quality = value.toIntOrNull()?.coerceIn(0, ScanQuality.entries.lastIndex) ?: ScanQuality.High.ordinal
                     "page" -> {
                         val corners = corners(parts.getOrNull(2)) ?: continue
                         if (value.isNotEmpty()) pages += Page(value, corners, corners(parts.getOrNull(3)))
                     }
                 }
             }
-            return ScanSession(shot, retake, forImage, name, pages)
+            return ScanSession(shot, retake, forImage, name, pages, quality)
         }
 
         // eight shares of the photo (x1, y1 … x4, y4), or null

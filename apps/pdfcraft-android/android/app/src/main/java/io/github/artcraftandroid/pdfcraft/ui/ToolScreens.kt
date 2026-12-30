@@ -1,11 +1,14 @@
 package io.github.artcraftandroid.pdfcraft.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,6 +52,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +66,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -70,8 +75,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -84,6 +93,8 @@ import androidx.annotation.StringRes
 import io.github.artcraftandroid.pdfcraft.R
 import io.github.artcraftandroid.pdfcraft.engine.toBitmap
 import io.github.artcraftandroid.pdfcraft.ui.viewer.formatSize
+import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlinx.coroutines.withContext
 
@@ -675,6 +686,99 @@ enum class ScanFilter(@StringRes val label: Int, val mode: String, val level: In
     LightText(R.string.tools_filter_light_text, "bw", 60),
 }
 
+/** Compression presets for saved scans, matching the 5-step slider in the File name dialog. */
+enum class ScanQuality(
+    @StringRes val label: Int,
+    val ppi: Int,
+    val abovePpi: Int,
+    val jpegQuality: Int,
+    val optimize: Boolean,
+) {
+    Low(R.string.tools_quality_low, 72, 108, 35, true),
+    Medium(R.string.tools_quality_medium, 110, 165, 50, true),
+    Regular(R.string.tools_quality_regular, 150, 225, 65, true),
+    High(R.string.tools_quality_high, 225, 337, 80, true),
+    Maximum(R.string.tools_quality_maximum, 300, 450, 95, false),
+}
+
+/** Area share (0..1) of a normalised 4-corner quad (x1, y1 … x4, y4). */
+internal fun quadArea(q: FloatArray): Float {
+    if (q.size != 8) return 1f
+    var sum = 0f
+    for (i in 0 until 4) {
+        val j = (i + 1) % 4
+        sum += q[2 * i] * q[2 * j + 1] - q[2 * j] * q[2 * i + 1]
+    }
+    return (abs(sum) * 0.5f).coerceIn(0f, 1f)
+}
+
+/** Reads JPEG APP0 JFIF DPI (x, y) if present; null when absent or unspecified. */
+internal fun parseJfifDpi(bytes: ByteArray): Pair<Double, Double>? {
+    if (bytes.size < 20 || bytes[0] != 0xFF.toByte() || bytes[1] != 0xD8.toByte()) return null
+    var i = 2
+    while (i + 4 <= bytes.size && bytes[i] == 0xFF.toByte()) {
+        val marker = bytes[i + 1].toInt() and 0xFF
+        if (marker == 0xFF) { i++; continue }
+        if (marker == 0xD9 || marker == 0xDA) break
+        val segLen = ((bytes[i + 2].toInt() and 0xFF) shl 8) or (bytes[i + 3].toInt() and 0xFF)
+        if (segLen < 2 || i + 2 + segLen > bytes.size) break
+        if (marker == 0xE0 && segLen >= 14 &&
+            bytes[i + 4] == 'J'.code.toByte() && bytes[i + 5] == 'F'.code.toByte() &&
+            bytes[i + 6] == 'I'.code.toByte() && bytes[i + 7] == 'F'.code.toByte() &&
+            bytes[i + 8] == 0.toByte()
+        ) {
+            val units = bytes[i + 11].toInt() and 0xFF
+            val x = ((bytes[i + 12].toInt() and 0xFF) shl 8) or (bytes[i + 13].toInt() and 0xFF)
+            val y = ((bytes[i + 14].toInt() and 0xFF) shl 8) or (bytes[i + 15].toInt() and 0xFF)
+            if (x > 0 && y > 0) {
+                return when (units) {
+                    1 -> x.toDouble() to y.toDouble()
+                    2 -> (x * 2.54) to (y * 2.54)
+                    else -> null
+                }
+            }
+        }
+        i += 2 + segLen
+    }
+    return null
+}
+
+/** Pixel count after applying crop share and optional doc_optimize DPI downsampling. */
+internal fun effectiveTargetPixels(
+    width: Int,
+    height: Int,
+    cropArea: Float,
+    dpi: Pair<Double, Double>?,
+    quality: ScanQuality,
+): Long {
+    val base = (width.toLong().coerceAtLeast(1L) * height.toLong().coerceAtLeast(1L)) * cropArea.coerceIn(0.05f, 1f)
+    if (!quality.optimize || dpi == null) return base.toLong().coerceAtLeast(1L)
+    val maxDpi = maxOf(dpi.first, dpi.second)
+    if (maxDpi <= quality.abovePpi) return base.toLong().coerceAtLeast(1L)
+    val scale = (quality.ppi.toDouble() / maxDpi).coerceIn(0.05, 1.0)
+    return (base * scale * scale).toLong().coerceAtLeast(1L)
+}
+
+/** Scales a JPEG sample byte size from [samplePixels] to [targetPixels]. */
+internal fun estimateJpegBytes(sampleBytes: Long, samplePixels: Long, targetPixels: Long): Long {
+    if (sampleBytes <= 0L || samplePixels <= 0L || targetPixels <= 0L) return 0L
+    val ratio = targetPixels.toDouble() / samplePixels.toDouble()
+    val factor = if (ratio > 1.0) ratio.pow(0.85) else ratio
+    return (sampleBytes * factor).toLong().coerceAtLeast(1L)
+}
+
+/** Guarantees Low <= Medium <= Regular <= High <= Maximum so dragging right never shrinks the estimate. */
+internal fun monotonicScanSizes(raw: Map<ScanQuality, Long>): Map<ScanQuality, Long> {
+    val out = LinkedHashMap<ScanQuality, Long>(ScanQuality.entries.size)
+    var prev = 0L
+    for (q in ScanQuality.entries) {
+        val v = maxOf(prev, raw[q] ?: prev)
+        out[q] = v
+        prev = v
+    }
+    return out
+}
+
 /** Scan: pages taken with the camera, reviewed (name, retake, crop, delete, look), then saved as a PDF. */
 @Composable
 fun ScanScreen(vm: AppViewModel) {
@@ -700,7 +804,7 @@ fun ScanScreen(vm: AppViewModel) {
     ToolScaffold(
         if (pages.isEmpty()) stringResource(R.string.common_tool_scan) else stringResource(R.string.tools_page_of, current.coerceAtMost(pages.lastIndex) + 1, pages.size),
         { vm.discardScan() },
-        stringResource(R.string.tools_save_pdf), pages.isNotEmpty(), { vm.saveScan(filter) },
+        stringResource(R.string.tools_save_pdf), pages.isNotEmpty(), { vm.saveScan(filter, vm.scanQuality) },
     ) {
         // the new file's name, changeable before it's saved (not when the pages go into an open document)
         if (vm.insertScanAt == null && vm.scanName.isNotBlank()) {
@@ -770,11 +874,132 @@ fun ScanScreen(vm: AppViewModel) {
     }
     if (naming) {
         var name by remember { mutableStateOf(vm.scanName) }
+        var quality by remember { mutableStateOf(vm.scanQuality) }
+        val pageSnapshot = pages.toList()
+        val isLossless = filter == ScanFilter.LightText
+        var sizes by remember(filter, pageSnapshot) { mutableStateOf<Map<ScanQuality, Long>?>(null) }
+        LaunchedEffect(naming, filter, pageSnapshot) {
+            if (!isLossless) sizes = vm.estimateScanSizes(pageSnapshot, filter)
+        }
         PdfDialog(
             onDismiss = { naming = false }, title = stringResource(R.string.common_file_name),
-            confirm = stringResource(R.string.common_ok), confirmEnabled = name.isNotBlank(), onConfirm = { vm.scanName = name.trim(); naming = false },
+            confirm = stringResource(R.string.common_ok), confirmEnabled = name.isNotBlank(),
+            onConfirm = { vm.scanName = name.trim(); vm.scanQuality = quality; naming = false },
         ) {
             PdfField(name, { name = it }, stringResource(R.string.common_file_name))
+            Spacer(Modifier.height(20.dp))
+            ScanQualitySlider(
+                quality = quality,
+                estimatedBytes = sizes?.get(quality),
+                lossless = isLossless,
+                onSelect = { quality = it },
+            )
+        }
+    }
+}
+
+/**
+ * 5-step Quality / File size control for the Scan File name dialog, styled in PdfCraft's dialog
+ * palette (#1473E6 thumb/track matching DialogPill) with five vertical tick marks.
+ */
+@Composable
+private fun ScanQualitySlider(
+    quality: ScanQuality,
+    estimatedBytes: Long?,
+    lossless: Boolean,
+    onSelect: (ScanQuality) -> Unit,
+) {
+    val c = pdfColors
+    val enabled = !lossless
+    val activeBlue = Color(0xFF1473E6)
+    val thumbColor = if (enabled) activeBlue else c.textSecondary.copy(alpha = 0.45f)
+    val trackInactive = c.divider
+    val trackActive = if (enabled) activeBlue.copy(alpha = 0.45f) else trackInactive
+    val tickColor = if (enabled) c.textSecondary.copy(alpha = 0.6f) else c.textSecondary.copy(alpha = 0.3f)
+    val steps = ScanQuality.entries.lastIndex
+    val currentOnSelect by rememberUpdatedState(onSelect)
+    val heading = stringResource(R.string.tools_quality_file_size)
+    val qualityLabel = stringResource(quality.label)
+    val estimateLabel = when {
+        lossless -> stringResource(R.string.tools_quality_lossless_note)
+        estimatedBytes != null -> stringResource(R.string.tools_quality_about_size, formatSize(estimatedBytes))
+        else -> stringResource(R.string.tools_quality_calculating)
+    }
+
+    Column(Modifier.fillMaxWidth()) {
+        Text(heading, color = c.label, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.height(14.dp))
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(qualityLabel, color = if (enabled) c.text else c.textSecondary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(2.dp))
+            Text(estimateLabel, color = c.textSecondary, fontSize = 14.sp)
+        }
+        Spacer(Modifier.height(10.dp))
+        Box(
+            Modifier.fillMaxWidth().height(36.dp)
+                .then(
+                    if (enabled) {
+                        Modifier
+                            .pointerInput(Unit) {
+                                val padPx = 10.dp.toPx()
+                                fun snap(x: Float): ScanQuality {
+                                    val span = (size.width - 2 * padPx).coerceAtLeast(1f)
+                                    val frac = ((x - padPx) / span).coerceIn(0f, 1f)
+                                    return ScanQuality.entries[(frac * steps).roundToInt().coerceIn(0, steps)]
+                                }
+                                detectTapGestures { currentOnSelect(snap(it.x)) }
+                            }
+                            .pointerInput(Unit) {
+                                val padPx = 10.dp.toPx()
+                                fun snap(x: Float): ScanQuality {
+                                    val span = (size.width - 2 * padPx).coerceAtLeast(1f)
+                                    val frac = ((x - padPx) / span).coerceIn(0f, 1f)
+                                    return ScanQuality.entries[(frac * steps).roundToInt().coerceIn(0, steps)]
+                                }
+                                detectHorizontalDragGestures { change, _ ->
+                                    change.consume()
+                                    currentOnSelect(snap(change.position.x))
+                                }
+                            }
+                    } else Modifier,
+                )
+                .semantics {
+                    contentDescription = heading
+                    stateDescription = "$qualityLabel, $estimateLabel"
+                    if (enabled) {
+                        progressBarRangeInfo = ProgressBarRangeInfo(quality.ordinal.toFloat(), 0f..steps.toFloat(), steps - 1)
+                        setProgress { value ->
+                            val idx = value.roundToInt().coerceIn(0, steps)
+                            currentOnSelect(ScanQuality.entries[idx])
+                            true
+                        }
+                    }
+                },
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val cy = size.height / 2f
+                val pad = 10.dp.toPx()
+                val startX = pad
+                val endX = (size.width - pad).coerceAtLeast(startX + 1f)
+                val span = endX - startX
+                val frac = quality.ordinal.toFloat() / steps.toFloat()
+                val thumbX = startX + frac * span
+                val trackStroke = 4.dp.toPx()
+                drawLine(trackInactive, Offset(startX, cy), Offset(endX, cy), strokeWidth = trackStroke, cap = StrokeCap.Round)
+                drawLine(trackActive, Offset(startX, cy), Offset(thumbX, cy), strokeWidth = trackStroke, cap = StrokeCap.Round)
+                val tickHalf = 6.dp.toPx()
+                val tickStroke = 1.5.dp.toPx()
+                for (i in 0..steps) {
+                    val tx = startX + (i.toFloat() / steps.toFloat()) * span
+                    drawLine(tickColor, Offset(tx, cy - tickHalf), Offset(tx, cy + tickHalf), strokeWidth = tickStroke, cap = StrokeCap.Round)
+                }
+                drawCircle(thumbColor, 10.dp.toPx(), Offset(thumbX, cy))
+            }
+        }
+        Spacer(Modifier.height(2.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(stringResource(R.string.tools_quality_minimum_label), color = c.textSecondary, fontSize = 12.sp)
+            Text(stringResource(R.string.tools_quality_maximum_label), color = c.textSecondary, fontSize = 12.sp)
         }
     }
 }

@@ -2036,6 +2036,9 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
 
     /** The scan's file name (without .pdf), set when its first page is taken and changeable before saving. */
     var scanName by mutableStateOf("")
+
+    /** The scan's quality/file size preset chosen in the File name dialog. */
+    var scanQuality by mutableStateOf(ScanQuality.High)
     private var shotFile: File? = null
     private var retakeIndex: Int? = null
 
@@ -2055,7 +2058,7 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
     /** The scan in progress (or the Add image photo being taken); null when there is none. */
     private fun scanSession(): ScanSession? {
         if (shotFile == null && scanPages.isEmpty()) return null
-        return ScanSession(shotFile?.path, retakeIndex, imageShot, scanName, scanPages.map { ScanSession.Page(it.file.path, it.corners, it.found) })
+        return ScanSession(shotFile?.path, retakeIndex, imageShot, scanName, scanPages.map { ScanSession.Page(it.file.path, it.corners, it.found) }, scanQuality.ordinal)
     }
 
     private fun restoreScan(text: String, session: ScanSession): kotlinx.coroutines.Job {
@@ -2064,6 +2067,7 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
         retakeIndex = session.retake
         imageShot = session.forImage
         scanName = session.name
+        scanQuality = ScanQuality.entries.getOrElse(session.quality) { ScanQuality.High }
         return viewModelScope.launch {
             val pages = withContext(Dispatchers.IO) {
                 session.pages.mapNotNull { p -> File(p.path).let { f -> scanThumb(f)?.let { ScanPage(f, it, p.corners, p.found) } } }
@@ -2400,6 +2404,8 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
         scanPages.forEach { it.file.delete() }
         scanPages.clear()
         scanName = ""
+        scanQuality = ScanQuality.High
+        scanSizeCache.clear()
         insertScanAt = null
         toolScreen = null
     }
@@ -2407,6 +2413,74 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
     /** Scan previews made lately, by photo, corners and look: switching back and forth is instant. */
     private val scanPreviews = object : LinkedHashMap<String, androidx.compose.ui.graphics.ImageBitmap>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, androidx.compose.ui.graphics.ImageBitmap>?) = size > 8
+    }
+
+    /** Cached size estimates per (page list + corners + filter) so dragging the slider is instant. */
+    private val scanSizeCache = object : LinkedHashMap<String, Map<ScanQuality, Long>>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<ScanQuality, Long>>?) = size > 4
+    }
+
+    /**
+     * Fast approximate PDF size for each [ScanQuality] preset, computed from the in-memory page
+     * thumbnails scaled to each photo's cropped/downsampled dimensions plus PDF overhead.
+     */
+    suspend fun estimateScanSizes(pages: List<ScanPage>, filter: ScanFilter): Map<ScanQuality, Long> {
+        if (pages.isEmpty()) return emptyMap()
+        val key = pages.joinToString("|") {
+            "${it.file.path}:${it.file.lastModified()}:${it.file.length()}:${it.corners.contentToString()}"
+        } + "|$filter"
+        scanSizeCache[key]?.let { return it }
+        return withContext(Dispatchers.IO) {
+            val overhead = 16_384L + 4_096L * pages.size
+            val totals = LongArray(ScanQuality.entries.size) { overhead }
+            val out = java.io.ByteArrayOutputStream(64 * 1024)
+            for (page in pages) {
+                val origThumb = page.thumb.asAndroidBitmap()
+                val samplePixels = origThumb.width.toLong() * origThumb.height.toLong()
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                runCatching { android.graphics.BitmapFactory.decodeFile(page.file.absolutePath, bounds) }
+                val fullW = if (bounds.outWidth > 0) bounds.outWidth else origThumb.width
+                val fullH = if (bounds.outHeight > 0) bounds.outHeight else origThumb.height
+                val dpi = runCatching {
+                    page.file.inputStream().use { input ->
+                        val header = ByteArray(64 * 1024)
+                        val n = input.read(header)
+                        if (n > 0) parseJfifDpi(if (n == header.size) header else header.copyOf(n)) else null
+                    }
+                }.getOrNull()
+                val crop = quadArea(page.corners)
+                val grayThumb = if (filter == ScanFilter.Grayscale) {
+                    runCatching {
+                        val copy = android.graphics.Bitmap.createBitmap(
+                            origThumb.width,
+                            origThumb.height,
+                            android.graphics.Bitmap.Config.ARGB_8888,
+                        )
+                        val canvas = android.graphics.Canvas(copy)
+                        val paint = android.graphics.Paint().apply {
+                            colorFilter = android.graphics.ColorMatrixColorFilter(
+                                android.graphics.ColorMatrix().apply { setSaturation(0f) },
+                            )
+                        }
+                        canvas.drawBitmap(origThumb, 0f, 0f, paint)
+                        copy
+                    }.getOrNull()
+                } else null
+                val bmp = grayThumb ?: origThumb
+                try {
+                    for ((i, q) in ScanQuality.entries.withIndex()) {
+                        out.reset()
+                        bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, q.jpegQuality, out)
+                        val targetPixels = effectiveTargetPixels(fullW, fullH, crop, dpi, q)
+                        totals[i] += estimateJpegBytes(out.size().toLong(), samplePixels, targetPixels)
+                    }
+                } finally {
+                    grayThumb?.recycle()
+                }
+            }
+            val raw = ScanQuality.entries.mapIndexed { i, q -> q to totals[i] }.toMap()
+            monotonicScanSizes(raw).also { scanSizeCache[key] = it }
+        }
     }
 
     /**
@@ -2444,8 +2518,8 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
         }
     }
 
-    /** Save the scanned pages as a PDF with [filter]'s look (or insert them where Organize asked). */
-    fun saveScan(filter: ScanFilter) = job(text(R.string.msg_busy_saving_scan)) { eng ->
+    /** Save the scanned pages as a PDF with [filter]'s look and [quality] compression (or insert them where Organize asked). */
+    fun saveScan(filter: ScanFilter, quality: ScanQuality = scanQuality) = job(text(R.string.msg_busy_saving_scan)) { eng ->
         val pages = scanPages.toList()
         val paths = pages.map { it.file.absolutePath }
         val created = eng.tool("doc_create", mapOf("from" to "images", "paths" to paths, "name" to "Scan"))
@@ -2468,14 +2542,48 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
                 busy = text(R.string.msg_busy_recognizing)
                 runCatching { eng.tool("ocr_recognize", mapOf("doc" to id)) }
             }
-            val out = tempFile("pdf")
-            eng.tool("doc_save", mapOf("doc" to id, "path" to out.absolutePath, "full" to true))
+            val rawOut = tempFile("pdf")
+            eng.tool("doc_save", mapOf("doc" to id, "path" to rawOut.absolutePath, "full" to true))
+            val out = if (quality.optimize && filter != ScanFilter.LightText) {
+                val optOut = tempFile("pdf")
+                val images = mapOf(
+                    "downsample" to true,
+                    "ppi" to quality.ppi,
+                    "above_ppi" to quality.abovePpi,
+                    "compression" to "jpeg",
+                    "quality" to quality.jpegQuality,
+                )
+                val optimized = runCatching {
+                    eng.tool(
+                        "doc_optimize",
+                        mapOf(
+                            "doc" to id,
+                            "path" to optOut.absolutePath,
+                            "color" to images,
+                            "gray" to images,
+                            "discard_thumbnails" to true,
+                            "remove_unreferenced_dests" to true,
+                        ),
+                    )
+                }.isSuccess
+                if (optimized && optOut.exists() && optOut.length() in 1 until rawOut.length()) {
+                    withContext(Dispatchers.IO) { rawOut.delete() }
+                    optOut
+                } else {
+                    withContext(Dispatchers.IO) { optOut.delete() }
+                    rawOut
+                }
+            } else {
+                rawOut
+            }
             val target = insertScanAt
             insertScanAt = null
             val chosen = scanName.trim()
             scanPages.forEach { it.file.delete() }
             scanPages.clear()
             scanName = ""
+            scanQuality = ScanQuality.High
+            scanSizeCache.clear()
             toolScreen = null
             if (target != null) {
                 runTool(target.first, "page_insert_file", mapOf("path" to out.absolutePath, "at" to target.second))
