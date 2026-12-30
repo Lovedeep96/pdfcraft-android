@@ -86,7 +86,7 @@ abstract class CargoNdkBuild : DefaultTask() {
             environment("CARGO_ENCODED_RUSTFLAGS", remap.joinToString("\u001f"))
             commandLine(
                 listOf(cargo.get(), "ndk") + targets +
-                    listOf("--platform", apiLevel.get().toString(), "-o", out, "build", "--release", "--locked", "-p", "pdfcraft-android", "--lib"),
+                    listOf("--platform", apiLevel.get().toString(), "-o", out, "build", "--profile", "android-release", "--locked", "-p", "pdfcraft-android", "--lib"),
             )
         }
         // cargo-ndk copies every shared library cargo left behind (dylib builds of a few
